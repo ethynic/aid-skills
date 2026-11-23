@@ -583,14 +583,17 @@ def values_to_markdown(values, max_cell=300):
         s = _EMBED_IMG_RE.sub("[图片]", str(v if v is not None else ""))
         return s.replace("\n", "<br>").replace("|", "\\|")[:max_cell]
 
-    lines = ["| 行 | " + " | ".join(clean(c) for c in norm[0]) + " |",
+    # 表头直接标注真实列字母（A:日期 B:xx...），防止把首列「行」当成 A 列而整体右移写错单元格
+    header_cells = ["%s:%s" % (col_letter(i + 1), clean(c)) for i, c in enumerate(norm[0])]
+    lines = ["| 行 | " + " | ".join(header_cells) + " |",
              "| " + " | ".join(["---"] * (width + 1)) + " |"]
     for i, r in enumerate(norm[1:], start=2):
         lines.append("| %d | " % i + " | ".join(clean(c) for c in r) + " |")
     lines.append("")
-    lines.append("说明: 「行」列为电子表格实际行号，第 1 行视为表头。修改单元格: "
-                 "sheet set <链接> --cell <列+行号，如 C5> --value <新值>。"
-                 "「[图片]」为单元格图片，用 sheet-images <链接> --row <行号> 下载后查看。")
+    lines.append("说明: 首列「行」是本工具生成的显示序号，不是表格的真实列！真实列字母见表头前缀"
+                 "（如 H:修改进度）。第 1 行视为表头。修改单元格推荐: "
+                 "sheet set <链接> --row <行号> --col <列名> --value <新值>；"
+                 "用 --cell 前必须核对表头字母。「[图片]」为单元格图片，用 sheet-images <链接> --row <行号> 下载后查看。")
     return "\n".join(lines)
 
 
@@ -1205,24 +1208,104 @@ def _normalize_select_value(value):
     return ','.join(parts)
 
 
+def _header_row(ss_token, creds, ws, width):
+    """读取第 1 行表头，返回 [(真实列字母, 表头文字)]。"""
+    rng = "%s!A1:%s1" % (ws.get("sheet_id"), col_letter(width))
+    vals = sheet_values(ss_token, creds, rng)
+    row = vals[0] if vals else []
+    return [(col_letter(i + 1), (v or "").strip() if isinstance(v, str) else str(v or ""))
+            for i, v in enumerate(row)]
+
+
+def _resolve_cell(args, ss, ws, creds):
+    """按 --cell 或 --row+--col 定位目标单元格，返回 (cell, 列字母, 行号)。
+
+    --col 传列名时按表头精确匹配（重名直接拒绝，防止歧义覆盖），传字母时原样使用。
+    """
+    if args.cell:
+        cell = args.cell.strip().upper()
+        if not re.fullmatch(r"[A-Z]+[0-9]+", cell):
+            raise FeishuError("单元格格式不正确（示例: C5）。--cell 列号+行号，如 C5；"
+                              "或改用 --row <行号> --col <列名> 让工具帮你定位列")
+        letter = re.match(r"[A-Z]+", cell).group()
+        return cell, letter, int(re.search(r"[0-9]+", cell).group())
+    if not getattr(args, "row", None) or not getattr(args, "col", None):
+        raise FeishuError("请指定目标单元格：--cell <列+行号>，或推荐 --row <行号> --col <列名或列字母>")
+    gp = ws.get("grid_properties") or {}
+    width = int(gp.get("column_count") or 26)
+    col = args.col.strip()
+    if re.fullmatch(r"[A-Za-z]+", col):
+        letter = col.upper()
+        return "%s%d" % (letter, args.row), letter, args.row
+    headers = _header_row(ss, creds, ws, width)
+    hits = [l for l, t in headers if t == col]
+    if not hits:
+        raise FeishuError("表头里找不到列「%s」。实际列: %s。注意 sheet-read 输出首列「行」是工具生成的序号，"
+                          "不是表格真实列，别把它算进列号" % (
+                              col, " ".join("%s=%s" % (l, t or "(空)") for l, t in headers)))
+    if len(hits) > 1:
+        raise FeishuError("列名「%s」在表头出现 %d 次（列 %s），有歧义，请改用 --cell 或 --col <列字母>"
+                          % (col, len(hits), "/".join(hits)))
+    return "%s%d" % (hits[0], args.row), hits[0], args.row
+
+
+def _print_row_context(ss, creds, ws, row_no, target_letter):
+    """打印整行旧值并标出写入位置，写前人工/模型核对，防止把值覆盖到错误的列。"""
+    gp = ws.get("grid_properties") or {}
+    width = int(gp.get("column_count") or 26)
+    headers = dict(_header_row(ss, creds, ws, width))
+    rng = "%s!A%d:%s%d" % (ws.get("sheet_id"), row_no, col_letter(width), row_no)
+    vals = sheet_values(ss, creds, rng)
+    row = vals[0] if vals else []
+    print("  第 %d 行写入位置核对（各列旧值）:" % row_no)
+    shown_target = False
+    for i in range(max(len(row), width)):
+        letter = col_letter(i + 1)
+        v = row[i] if i < len(row) else None
+        s = str(v if v is not None else "").strip()
+        is_target = (letter == target_letter)
+        if not s and not is_target:
+            continue
+        text = (s[:60] + ("…" if len(s) > 60 else "")).replace("\n", " ")
+        print("    %s[%s] = %s%s" % (letter, headers.get(letter) or "(无表头)",
+                                     text or "(空)", "   <-- 本次写入" if is_target else ""))
+        shown_target = shown_target or is_target
+    if not shown_target:
+        print("    %s[%s] = (旧行此列为空)   <-- 本次写入" % (target_letter, headers.get(target_letter) or "(无表头)"))
+
+
 def cmd_sheet_set(args, creds):
     ss, hint = resolve_spreadsheet(args.doc, creds)
     sheets = get_worksheets(ss, creds)
     ws = pick_worksheet(sheets, args.sheet or hint)
-    cell = args.cell.strip().upper()
-    if not re.fullmatch(r"[A-Z]+[0-9]+", cell):
-        raise FeishuError("单元格格式不正确（示例: C5）。--cell 列号+行号，如 C5")
+    cell, letter, row_no = _resolve_cell(args, ss, ws, creds)
     value = args.value.strip()
     if getattr(args, "select", False):
         value = _normalize_select_value(value)
     rng = "%s!%s:%s" % (ws.get("sheet_id"), cell, cell)  # 飞书 v2 端点不接受单锚点范围（如 I8），必须双锚点
     old = sheet_values(ss, creds, rng)
     old_v = old[0][0] if old and old[0] else ""
+    _print_row_context(ss, creds, ws, row_no, letter)
     call_api("PUT", "/sheets/v2/spreadsheets/%s/values" % ss, creds,
              body={"valueRange": {"range": rng, "values": [[value]]}})
     print("✓ 单元格已更新 「%s」!%s" % (ws.get("title"), cell))
     print("  旧: %s" % old_v)
     print("  新: %s" % value)
+    return 0
+
+
+def cmd_sheet_cols(args, creds):
+    """列出表头行的真实列字母 ↔ 列名，写单元格前用它核对列，防止列错位覆盖。"""
+    ss, hint = resolve_spreadsheet(args.doc, creds)
+    sheets = get_worksheets(ss, creds)
+    ws = pick_worksheet(sheets, args.sheet or hint)
+    gp = ws.get("grid_properties") or {}
+    width = int(gp.get("column_count") or 26)
+    headers = _header_row(ss, creds, ws, width)
+    print("工作表「%s」(sheet_id=%s) 真实列映射:" % (ws.get("title"), ws.get("sheet_id")))
+    for l, t in headers:
+        print("  %s = %s" % (l, t or "(空)"))
+    print("提示: sheet-read 输出首列「行」是工具生成的序号，不是表格真实列；真实列以上面字母为准。")
     return 0
 
 
@@ -1330,7 +1413,8 @@ def run_selftest():
     check("col_letter", col_letter(1) == "A" and col_letter(26) == "Z"
           and col_letter(27) == "AA" and col_letter(52) == "AZ")
     smd = values_to_markdown([["任务", "状态"], ["登录", "待开发"], ["支付", "已完成"]])
-    for frag in ["| 行 | 任务 | 状态 |", "| 2 | 登录 | 待开发 |", "| 3 | 支付 | 已完成 |"]:
+    for frag in ["| 行 | A:任务 | B:状态 |", "| 2 | 登录 | 待开发 |", "| 3 | 支付 | 已完成 |",
+                 "不是表格的真实列"]:
         check("sheet render: %s" % frag, frag in smd)
     imd = values_to_markdown([["备注"], ["[{'id': 1, 'type': 'embed-image'}]"]])
     check("sheet render 图片占位符", "[图片]" in imd and "embed-image" not in imd)
@@ -1493,9 +1577,16 @@ def build_parser():
     sp.add_argument("--out", help="写入文件而不是标准输出")
     sp.set_defaults(func=cmd_sheet_read)
 
+    sp = sub.add_parser("sheet-cols", parents=[common], help="列出表头：真实列字母=列名（写单元格前核对列用）")
+    sp.add_argument("doc", help="表格链接或 token")
+    sp.add_argument("--sheet", help="工作表名称或 sheet_id（默认 URL 指定的或第一个）")
+    sp.set_defaults(func=cmd_sheet_cols)
+
     sp = sub.add_parser("sheet-set", parents=[common], help="修改电子表格单元格")
     sp.add_argument("doc", help="表格链接或 token")
-    sp.add_argument("--cell", required=True, help="单元格（列+行号，如 C5）")
+    sp.add_argument("--cell", help="单元格（列+行号，如 C5）；推荐改用 --row+--col 按列名定位，防列错位")
+    sp.add_argument("--row", type=int, help="行号（配合 --col；与 sheet-read 输出的「行」一致）")
+    sp.add_argument("--col", help="列名（按表头精确匹配，重名拒绝）或列字母（如 H）；配合 --row")
     sp.add_argument("--value", required=True, help="新值")
     sp.add_argument("--select", action="store_true",
                     help="按选项列（单选/多选）规整：全角逗号转半角、按逗号拆分并去除各项首尾空格。"
