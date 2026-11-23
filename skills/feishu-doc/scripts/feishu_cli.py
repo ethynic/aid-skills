@@ -1196,6 +1196,15 @@ def cmd_sheet_read(args, creds):
     return 0
 
 
+def _normalize_select_value(value):
+    """选项列（单选/多选）写入规整：全角逗号转半角，按逗号拆分并去除各项
+    首尾空格后重组。飞书 v2 写入接口对多选字段按英文半角逗号拆分逐个匹配
+    选项，匹配不上会新建重复选项——全角逗号/首尾空格是"写入值与下拉选项
+    文本一致却不命中"的主要根因。"""
+    parts = [p.strip() for p in value.replace('，', ',').split(',') if p.strip()]
+    return ','.join(parts)
+
+
 def cmd_sheet_set(args, creds):
     ss, hint = resolve_spreadsheet(args.doc, creds)
     sheets = get_worksheets(ss, creds)
@@ -1203,14 +1212,17 @@ def cmd_sheet_set(args, creds):
     cell = args.cell.strip().upper()
     if not re.fullmatch(r"[A-Z]+[0-9]+", cell):
         raise FeishuError("单元格格式不正确（示例: C5）。--cell 列号+行号，如 C5")
+    value = args.value.strip()
+    if getattr(args, "select", False):
+        value = _normalize_select_value(value)
     rng = "%s!%s:%s" % (ws.get("sheet_id"), cell, cell)  # 飞书 v2 端点不接受单锚点范围（如 I8），必须双锚点
     old = sheet_values(ss, creds, rng)
     old_v = old[0][0] if old and old[0] else ""
     call_api("PUT", "/sheets/v2/spreadsheets/%s/values" % ss, creds,
-             body={"valueRange": {"range": rng, "values": [[args.value]]}})
+             body={"valueRange": {"range": rng, "values": [[value]]}})
     print("✓ 单元格已更新 「%s」!%s" % (ws.get("title"), cell))
     print("  旧: %s" % old_v)
-    print("  新: %s" % args.value)
+    print("  新: %s" % value)
     return 0
 
 
@@ -1485,6 +1497,9 @@ def build_parser():
     sp.add_argument("doc", help="表格链接或 token")
     sp.add_argument("--cell", required=True, help="单元格（列+行号，如 C5）")
     sp.add_argument("--value", required=True, help="新值")
+    sp.add_argument("--select", action="store_true",
+                    help="按选项列（单选/多选）规整：全角逗号转半角、按逗号拆分并去除各项首尾空格。"
+                         "写入带下拉选项的列时必须加此标志，否则不匹配会新建重复选项")
     sp.add_argument("--sheet", help="工作表名称或 sheet_id（默认 URL 指定的或第一个）")
     sp.set_defaults(func=cmd_sheet_set)
 
