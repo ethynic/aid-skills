@@ -13,7 +13,7 @@ aid-skills/
     │   ├── README.md    # 用户配置指南（飞书应用创建/授权）
     │   ├── references/  # 按需阅读的参考文档
     │   └── scripts/     # 可执行脚本（零依赖）
-    ├── dev-workflow/    # 三智能体开发流程（纯流程指令，单文件）
+    ├── dev-workflow/    # 按风险分级的开发与验证流程（纯流程指令，单文件）
     │   └── SKILL.md
     └── <your-skill>/    # 未来的新技能照此结构添加
 ```
@@ -23,7 +23,7 @@ aid-skills/
 | 技能 | 用途 | 依赖 |
 | --- | --- | --- |
 | [feishu-doc](skills/feishu-doc/) | 读取/搜索/修改飞书文档与电子表格；总结开发任务；更新任务状态 | Python 3.8+（仅标准库）+ 飞书自建应用凭据 |
-| [dev-workflow](skills/dev-workflow/) | 三智能体开发流程：开发、测试两个子智能体 + 主控者亲自 CodeReview，通过后提交该 Phase（分支与 worktree 先与用户确认），合并主分支前人工把关 | 无（纯流程指令） |
+| [dev-workflow](skills/dev-workflow/) | 低风险直接修改并检查，常规任务由独立智能体测试和评审，高风险任务由开发、测试和评审三个角色串行完成。工作区、提交与合并遵循项目授权 | 无（纯流程指令） |
 
 ## 安装
 
